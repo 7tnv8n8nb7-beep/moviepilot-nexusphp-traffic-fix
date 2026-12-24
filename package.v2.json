@@ -75,5 +75,16 @@
     "history": {
       "v1.0.0": "挂钩 IndexerModule.refresh_userdata，针对峨嵋派解析 userinfo_stats 与 user.php 用户页"
     }
+  },
+  "HdtTr4kerSiteFix": {
+    "name": "核弹头与 Torr9 站点数据解析修复",
+    "description": "适配 HD-Torrents(TBDev) 与 TR4KER/Torr9(Laravel /api/me)，修复上传/下载/分享率/积分/等级等数据",
+    "labels": "站点,数据修复,HD-Torrents,核弹头,Torr9,TR4KER",
+    "version": "1.0.0",
+    "author": "WorkBuddy",
+    "level": 1,
+    "history": {
+      "v1.0.0": "核弹头解析首页统计条 + usercp.php 用户面板；Torr9/TR4KER 调用 /api/me 并支持 DOM 兜底"
+    }
   }
 }
