@@ -136,7 +136,7 @@ apply_patch()
 class NexusphpTrafficFix(_PluginBase):
     plugin_name = "NexusPHP 流量解析修复"
     plugin_desc = "适配新版 NexusPHP 统计卡片，补齐上传/下载量"
-    plugin_version = "1.0.4"
+    plugin_version = "1.0.5"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "nexusphptrafficfix_"
     plugin_order = 1
@@ -172,6 +172,21 @@ class NexusphpTrafficFix(_PluginBase):
             info["detail"] = [getattr(fn, "__name__", ""), getattr(fn2, "__name__", "")]
             info["last_diag"] = getattr(C, "_LAST_FIXUP_DIAG", None)
             info["module"] = getattr(fn, "__module__", "")
+            from app.modules.indexer import IndexerModule
+            from app.modules.indexer.parser import SiteSchema
+            matches = []
+            for cls in IndexerModule._site_schemas:
+                if getattr(cls, "schema", None) == SiteSchema.NexusPhp:
+                    f1 = getattr(cls, "_parse_user_traffic_info", None)
+                    f2 = getattr(cls, "_fixup_traffic_info", None)
+                    matches.append({
+                        "cls": f"{cls.__module__}.{cls.__name__}",
+                        "same_class": cls is C,
+                        "traffic_fn": f"{getattr(f1, '__module__', '')}.{getattr(f1, '__name__', '')}",
+                        "fixup_fn": f"{getattr(f2, '__module__', '')}.{getattr(f2, '__name__', '')}",
+                        "patched": getattr(cls, "_traffic_fix_patched", False),
+                    })
+            info["nexusphp_schemas"] = matches
         except Exception as e:
             info["detail"] = f"import err: {e}"
         return info
