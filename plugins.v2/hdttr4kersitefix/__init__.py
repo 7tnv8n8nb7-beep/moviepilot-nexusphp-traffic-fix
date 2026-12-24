@@ -798,6 +798,21 @@ def _patched_refresh_userdata(self, site):
     return _call_original(self, site)
 
 
+def _resolve_orig(fn):
+    """沿旧包装函数的 __globals__['_ORIG_REFRESH'] 回溯到真正的原始 refresh_userdata。"""
+    seen = set()
+    cur = fn
+    while callable(cur) and id(cur) not in seen:
+        seen.add(id(cur))
+        g = getattr(cur, "__globals__", None) or {}
+        prev = g.get("_ORIG_REFRESH")
+        if callable(prev) and prev is not cur:
+            cur = prev
+            continue
+        break
+    return cur
+
+
 def apply_patch() -> bool:
     try:
         from app.modules.indexer import IndexerModule
@@ -806,16 +821,13 @@ def apply_patch() -> bool:
     cur = getattr(IndexerModule, "refresh_userdata", None)
     if cur is None:
         return False
-    if getattr(IndexerModule, _ORIG_ATTR, None) is None and cur is not _patched_refresh_userdata:
-        cand = cur
-        # 若当前挂着旧版/其他插件的包装函数，沿它们的 _ORIG_REFSH 回溯到真正的原始方法
-        for _ in range(4):
-            mod = sys.modules.get(getattr(cand, "__module__", ""))
-            prev = getattr(mod, "_ORIG_REFRESH", None) if mod is not None else None
-            if not callable(prev) or prev is cand:
-                break
-            cand = prev
-        setattr(IndexerModule, _ORIG_ATTR, cand)
+    stored = getattr(IndexerModule, _ORIG_ATTR, None)
+    if stored is None:
+        setattr(IndexerModule, _ORIG_ATTR, _resolve_orig(cur))
+    else:
+        fixed = _resolve_orig(stored)
+        if fixed is not None and fixed is not stored and fixed is not _patched_refresh_userdata:
+            setattr(IndexerModule, _ORIG_ATTR, fixed)
     if IndexerModule.refresh_userdata is not _patched_refresh_userdata:
         IndexerModule.refresh_userdata = _patched_refresh_userdata
     try:
@@ -832,7 +844,7 @@ apply_patch()
 class HdtTr4kerSiteFix(_PluginBase):
     plugin_name = "站点用户数据解析修复（峨嵋派/核弹头/Torr9）"
     plugin_desc = "适配峨嵋派、HD-Torrents(核弹头)、TR4KER/Torr9，修复上传/下载/分享率/积分/等级等数据"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "hdttr4kersitefix_"
     plugin_order = 1
