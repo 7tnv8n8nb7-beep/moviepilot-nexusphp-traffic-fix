@@ -62,13 +62,20 @@ def _patched_fixup_traffic_info(self, html):
 def apply_patch() -> bool:
     """给 NexusPhpSiteUserInfo 打上幂等补丁。"""
     try:
+        from app.log import logger
         from app.modules.indexer.parser.nexus_php import NexusPhpSiteUserInfo
-    except Exception:
+    except Exception as e:
+        try:
+            from app.log import logger
+            logger.warn(f"NexusphpTrafficFix 导入解析器失败: {e}")
+        except Exception:
+            pass
         return False
     if getattr(NexusPhpSiteUserInfo, "_traffic_fix_patched", False):
         return True
     NexusPhpSiteUserInfo._fixup_traffic_info = _patched_fixup_traffic_info
     NexusPhpSiteUserInfo._traffic_fix_patched = True
+    logger.info("NexusphpTrafficFix 已修补 NexusPhpSiteUserInfo._fixup_traffic_info")
     return True
 
 
@@ -78,13 +85,19 @@ apply_patch()
 class NexusphpTrafficFix(_PluginBase):
     plugin_name = "NexusPHP 流量解析修复"
     plugin_desc = "适配新版 NexusPHP 统计卡片，从用户详情表格补齐上传/下载量"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "nexusphptrafficfix_"
     plugin_order = 1
 
     def init_plugin(self, config: dict = None):
         apply_patch()
+
+    def stop_service(self):
+        pass
+
+    def get_page(self) -> list:
+        return []
 
     def get_state(self) -> bool:
         return True
