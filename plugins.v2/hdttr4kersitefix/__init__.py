@@ -6,8 +6,13 @@
      usercp.php?uid= 用户面板（Uploaded/Downloaded/Joined on/Seed Bonus Points）
   3) Torr9 / TR4KER tr4ker.net —— Laravel SPA，GET /api/me（uploaded/bonus_upload/
      downloaded/bonus_download/money 等），并支持首页 DOM 兜底
+  4) 好学 hxpt.org —— 已改版为 FluxTorrent（Next.js 前端 + /api/v1 只读兼容层）：
+     - 用户数据：GET /api/v1/compat/nexusphp/user.json（Authorization: Token fxo_...）
+     - 搜索/站点测试/绿点：GET /api/v1/compat/nexusphp/torrents.json、下载走 download.php
+     站点网关会对默认 MoviePilot User-Agent 返回 503，因此 API 请求使用浏览器 UA，503 退避重试
 
-实现方式：挂钩 IndexerModule.refresh_userdata，按站点域名分发给对应解析器。
+实现方式：挂钩 IndexerModule.refresh_userdata / search_torrents / async_search_torrents /
+get_search_page_size 与 SiteChain.test，按站点域名分发给对应解析器。
 原始 refresh_userdata 保存在 IndexerModule._site_userdata_orig_refresh（类属性），
 用于其余站点透传，避免多个插件互相包装或模块 reload 后递归/失效。
 """
@@ -15,8 +20,9 @@ import inspect
 import json
 import re
 import sys
+import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
@@ -24,6 +30,7 @@ from app.plugins import _PluginBase
 from app.utils.string import StringUtils
 
 _LAST_DIAG = {}
+_LAST_SEARCH_DIAG = {}
 DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 _ORIG_ATTR = "_site_userdata_orig_refresh"
@@ -848,6 +855,552 @@ def _refresh_tr4ker(site: dict) -> tuple:
 
 
 # ===========================================================================
+# 4) 好学 hxpt.org（FluxTorrent：Next.js + /api/v1 只读兼容层）
+# ===========================================================================
+
+_HXPT_PROMOTION = {
+    "free": (0.0, 1.0),
+    "x2free": (0.0, 2.0),
+    "half": (0.5, 1.0),
+    "x2half": (0.5, 2.0),
+    "x2": (1.0, 2.0),
+    "p30": (0.3, 1.0),
+}
+_HXPT_NEWZNAB_MEDIA = {
+    2000: "电影", 2010: "电影", 2030: "电影", 2040: "电影", 2045: "电影",
+    5000: "电视剧", 5030: "电视剧", 5040: "电视剧", 5060: "电视剧",
+    5070: "电视剧", 5080: "电视剧", 5090: "电视剧",
+    7000: "系列", 7010: "系列", 7020: "系列", 7030: "系列",
+}
+_HXPT_CATEGORY_MEDIA = {
+    "电影": "电影", "电视剧": "电视剧", "短剧": "电视剧", "综艺": "电视剧",
+    "动漫": "电视剧", "纪录片": "电视剧", "教育影音": "电视剧",
+    "有声书": "系列", "电子书": "系列",
+}
+
+
+def _is_hxpt_site(site: dict) -> bool:
+    blob = f"{site.get('domain') or ''} {site.get('url') or ''} {site.get('name') or ''}".lower()
+    return any(k in blob for k in ("hxpt.org", "hxpt.top", "haoxue", "好学"))
+
+
+def _hxpt_base(site: dict) -> str:
+    raw = str(site.get("url") or site.get("domain") or "").strip()
+    if raw and "://" not in raw:
+        raw = "https://" + raw
+    if not raw:
+        raw = "https://www.hxpt.org/"
+    return raw.rstrip("/")
+
+
+def _hxpt_token(site: dict) -> str:
+    return str(site.get("apikey") or site.get("token") or "").strip()
+
+
+def _hxpt_ua(site: dict) -> str:
+    """默认 MP UA 会被好学网关 503，统一改用浏览器 UA；站点显式配置的其他 UA 优先。"""
+    ua = str(site.get("ua") or "").strip()
+    try:
+        from app.core.config import settings
+        default_ua = getattr(settings, "USER_AGENT", None)
+        if not ua or (default_ua and ua == default_ua):
+            return getattr(settings, "NORMAL_USER_AGENT", None) or DEFAULT_UA
+    except Exception:
+        pass
+    return ua or DEFAULT_UA
+
+
+def _hxpt_join_at(value) -> Optional[str]:
+    s = str(value or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone(timedelta(hours=8)))
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return _parse_join_at(s)
+
+
+def _hxpt_api_get(site: dict, path: str, params: dict = None, timeout: int = 30, retries: int = 2) -> tuple:
+    """GET FluxTorrent 兼容层只读接口（Authorization: Token fxo_...），503 退避重试最多两次。
+    返回 (status, payload, err)。"""
+    token = _hxpt_token(site)
+    if not token:
+        return None, None, "未配置开放 API 令牌（好学「安全设置→开放 API 令牌」创建 fxo_ 开头、read 权限令牌，填入站点 API Key）"
+    try:
+        from app.utils.http import RequestUtils
+        from app.core.config import settings
+    except Exception:
+        return None, None, "import_error"
+    url = f"{_hxpt_base(site)}/api/v1/{str(path).lstrip('/')}"
+    headers = {
+        "Authorization": f"Token {token}",
+        "Accept": "application/json",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "User-Agent": _hxpt_ua(site),
+    }
+    proxies = getattr(settings, "PROXY", None) if site.get("proxy") else None
+    try:
+        timeout = int(site.get("timeout") or timeout or 30)
+    except Exception:
+        timeout = 30
+    if timeout < 15:
+        timeout = 15
+
+    status, text = None, ""
+    for attempt in range(retries + 1):
+        try:
+            res = RequestUtils(headers=headers, timeout=timeout, proxies=proxies).get_res(url=url, params=params)
+        except Exception as e:
+            return None, None, f"{type(e).__name__}: {str(e)[:160]}"
+        if res is None:
+            return None, None, "res=None（连接失败/超时/DNS/代理异常）"
+        status = getattr(res, "status_code", None)
+        text = getattr(res, "text", "") or ""
+        if status == 503 and attempt < retries:
+            time.sleep(3 * (attempt + 1))
+            continue
+        break
+
+    payload = None
+    if text:
+        try:
+            payload = json.loads(text.lstrip("\ufeff"))
+        except Exception:
+            payload = None
+    if status != 200:
+        msg = payload.get("message") if isinstance(payload, dict) else None
+        if msg:
+            return status, payload, f"HTTP {status}: {msg}"
+        return status, payload, f"HTTP {status}: {re.sub(r'\s+', ' ', text)[:120]}"
+    if not isinstance(payload, dict):
+        return status, None, f"响应不是 JSON（HTTP {status}）: {re.sub(r'\s+', ' ', text)[:120]}"
+    return status, payload, None
+
+
+def _hxpt_fetch_user(site: dict) -> tuple:
+    """读取 /api/v1/compat/nexusphp/user.json 并用 ptppUserInfo 补 leeching，返回 (parsed, diag)。"""
+    diag = {"stage": "refresh", "site": site.get("name"), "domain": site.get("domain"), "adapter": "hxpt"}
+    status, payload, err = _hxpt_api_get(site, "compat/nexusphp/user.json")
+    diag["user_status"] = status
+    if err:
+        diag["user_err"] = err
+    if not isinstance(payload, dict) or payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
+        if isinstance(payload, dict):
+            diag["error"] = f"user.json 返回 code={payload.get('code')} message={payload.get('message')}"
+        else:
+            diag["error"] = err or "compat/nexusphp/user.json 无有效响应"
+        return None, diag
+    data = payload["data"]
+
+    try:
+        upload = int(data.get("uploaded") or 0)
+        download = int(data.get("downloaded") or 0)
+        seeding = int(data.get("seeding") or 0)
+        seeding_size = int(data.get("seedingSize") or data.get("seeding_size") or 0)
+        bonus = float(data.get("seedbonus") or 0.0)
+    except Exception:
+        upload = _to_int_num(data.get("uploaded"))
+        download = _to_int_num(data.get("downloaded"))
+        seeding = _to_int_num(data.get("seeding"))
+        seeding_size = _to_int_num(data.get("seedingSize") or data.get("seeding_size"))
+        bonus = _to_float(data.get("seedbonus"))
+
+    ratio_inf = data.get("ratio_infinite") is True
+    ratio = 0.0 if ratio_inf else _to_float(data.get("ratio"))
+    if ratio <= 0 and not ratio_inf and download > 0:
+        ratio = round(upload / download, 3)
+
+    parsed = {
+        "userid": data.get("id"),
+        "username": data.get("username"),
+        "user_level": data.get("class_name") or (str(data.get("class")) if data.get("class") is not None else None),
+        "join_at": _hxpt_join_at(data.get("joinTime") or data.get("join_at")),
+        "upload": upload,
+        "download": download,
+        "ratio": float(ratio),
+        "bonus": bonus,
+        "seeding": seeding,
+        "seeding_size": seeding_size,
+        "leeching": 0,
+        "leeching_size": 0,
+    }
+    if parsed.get("username") is None and not upload and not download:
+        diag["error"] = "user.json 未返回有效用户数据"
+        return None, diag
+
+    # ptppUserInfo 补充 leeching 等字段（失败不影响主结果）
+    try:
+        st2, p2, err2 = _hxpt_api_get(site, "plugins/ptppUserInfo", retries=0)
+        diag["ptpp_status"] = st2
+        if err2:
+            diag["ptpp_err"] = err2
+        d2 = p2.get("data") if isinstance(p2, dict) and p2.get("code") == 0 else None
+        if isinstance(d2, dict):
+            if d2.get("leeching") is not None:
+                parsed["leeching"] = _to_int_num(d2.get("leeching"))
+            if not parsed.get("user_level"):
+                parsed["user_level"] = d2.get("levelName")
+            if not parsed.get("join_at"):
+                parsed["join_at"] = _hxpt_join_at(d2.get("joinTime"))
+            if not parsed.get("seeding_size"):
+                parsed["seeding_size"] = _to_int_num(d2.get("seedingSize"))
+            if not parsed.get("seeding"):
+                parsed["seeding"] = _to_int_num(d2.get("seeding"))
+            if not parsed.get("bonus"):
+                parsed["bonus"] = _to_float(d2.get("bonus"))
+            if not parsed.get("username"):
+                parsed["username"] = d2.get("name")
+            if not parsed.get("userid"):
+                parsed["userid"] = d2.get("id")
+    except Exception:
+        diag["ptpp_error"] = traceback.format_exc()[-300:]
+
+    diag["parsed"] = {k: parsed.get(k) for k in (
+        "userid", "username", "user_level", "join_at", "upload", "download",
+        "ratio", "bonus", "seeding", "seeding_size", "leeching")}
+    diag["success"] = True
+    return parsed, diag
+
+
+def _refresh_hxpt(site: dict) -> tuple:
+    parsed, diag = _hxpt_fetch_user(site)
+    if not parsed:
+        return None, diag
+    try:
+        return _build_site_userdata(site, parsed), diag
+    except Exception:
+        diag["error"] = traceback.format_exc()[-500:]
+        return None, diag
+
+
+def _hxpt_media_type(item: dict) -> str:
+    nz = item.get("category_newznab")
+    try:
+        nz = int(nz) if nz is not None else None
+    except Exception:
+        nz = None
+    mt = _HXPT_NEWZNAB_MEDIA.get(nz)
+    if not mt:
+        mt = _HXPT_CATEGORY_MEDIA.get(str(item.get("category_name") or "").strip())
+    return mt or "未知"
+
+
+def _hxpt_fetch_torrents(site: dict, keyword=None, page=0, pagesize: int = 50) -> tuple:
+    """GET /api/v1/compat/nexusphp/torrents.json，返回 (items, meta, err)。"""
+    try:
+        pg = int(page or 0) + 1
+    except Exception:
+        pg = 1
+    params = {"page": pg, "pagesize": pagesize}
+    kw = str(keyword or "").strip()
+    if kw:
+        params["keyword"] = kw
+    status, payload, err = _hxpt_api_get(site, "compat/nexusphp/torrents.json", params=params, retries=2)
+    if err:
+        return None, {"status": status, "page": pg}, err
+    if not isinstance(payload, dict) or payload.get("code") != 0:
+        msg = payload.get("message") if isinstance(payload, dict) else ""
+        code = payload.get("code") if isinstance(payload, dict) else "?"
+        return None, {"status": status, "page": pg}, f"code={code} {msg or ''}".strip()
+    data = payload.get("data") or {}
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        items = []
+    meta = {
+        "status": status, "page": pg,
+        "page_size": data.get("page_size") if isinstance(data, dict) else None,
+        "has_more": data.get("has_more") if isinstance(data, dict) else None,
+        "count": len(items),
+    }
+    return items, meta, None
+
+
+def _hxpt_item_to_torrent(item: dict, base: str, token: str) -> dict:
+    def _num(v):
+        try:
+            return int(v) if v is not None else 0
+        except Exception:
+            return 0
+
+    tid = item.get("id")
+    promotion = str(item.get("promotion") or "").strip().lower()
+    d_factor, u_factor = _HXPT_PROMOTION.get(promotion, (1.0, 1.0))
+    if not promotion and item.get("free") is True:
+        d_factor, u_factor = 0.0, 1.0
+    labels = []
+    if item.get("official") is True:
+        labels.append("官方")
+    pname = item.get("promotion_name")
+    if pname and str(pname).strip():
+        labels.append(str(pname).strip())
+    pubdate = None
+    try:
+        if item.get("added") is not None:
+            pubdate = datetime.fromtimestamp(int(item.get("added")), timezone(timedelta(hours=8))).strftime(
+                "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        pubdate = None
+    return {
+        "title": item.get("name") or "",
+        "description": item.get("small_descr") or "",
+        "enclosure": f"{base}/api/v1/compat/nexusphp/download.php?id={tid}&apikey={token}",
+        "pubdate": pubdate,
+        "size": _num(item.get("size")),
+        "seeders": _num(item.get("seeders")),
+        "peers": _num(item.get("leechers")),
+        "grabs": _num(item.get("completed")),
+        "downloadvolumefactor": d_factor,
+        "uploadvolumefactor": u_factor,
+        "page_url": f"{base}/torrent/{tid}",
+        "labels": labels,
+        "category": _hxpt_media_type(item),
+    }
+
+
+def _hxpt_search(site: dict, keyword=None, page=0) -> list:
+    """执行好学 FluxTorrent 搜索并返回 TorrentInfo 列表，同时更新站点统计（成功即转绿点）。"""
+    from app.core.context import TorrentInfo
+    from app.db.site_oper import SiteOper
+    from app.utils.string import StringUtils
+
+    global _LAST_SEARCH_DIAG
+    domain = StringUtils.get_url_domain(site.get("domain") or site.get("url")) or "hxpt.org"
+    started = datetime.now()
+    diag = {"stage": "search", "site": site.get("name"), "domain": site.get("domain"),
+            "adapter": "hxpt", "keyword": keyword, "page": page}
+    result, error = [], False
+    try:
+        base = _hxpt_base(site)
+        token = _hxpt_token(site)
+        if not token:
+            raise RuntimeError("未配置开放 API 令牌（好学「安全设置→开放 API 令牌」创建 fxo_ 开头、read 权限令牌，填入站点 API Key）")
+        items, meta, err = _hxpt_fetch_torrents(site, keyword=keyword, page=page)
+        diag.update(meta or {})
+        if err:
+            error = True
+            diag["error"] = err
+        else:
+            for it in items or []:
+                if not isinstance(it, dict) or it.get("id") is None:
+                    continue
+                try:
+                    payload = _hxpt_item_to_torrent(it, base, token)
+                except Exception:
+                    continue
+                result.append(TorrentInfo(
+                    site=site.get("id"),
+                    site_name=site.get("name"),
+                    site_cookie=site.get("cookie"),
+                    site_ua=site.get("ua") or _hxpt_ua(site),
+                    site_proxy=bool(site.get("proxy")),
+                    site_order=site.get("pri"),
+                    site_downloader=site.get("downloader"),
+                    **payload,
+                ))
+    except Exception:
+        error = True
+        diag["error"] = traceback.format_exc()[-600:]
+        result = []
+    seconds = max(0, int((datetime.now() - started).total_seconds()))
+    try:
+        if error:
+            SiteOper().fail(domain)
+        else:
+            SiteOper().success(domain=domain, seconds=seconds)
+    except Exception:
+        diag["stat_error"] = traceback.format_exc()[-300:]
+    diag["seconds"] = seconds
+    diag["result_count"] = len(result)
+    _LAST_SEARCH_DIAG = diag
+    try:
+        from app.log import logger
+        if error:
+            logger.warning(f"SiteUserDataFix search: {diag}")
+        else:
+            logger.debug(f"SiteUserDataFix search: {diag}")
+    except Exception:
+        pass
+    return result
+
+
+def _hxpt_test(domain: str, site: dict) -> tuple:
+    """站点连接测试：用开放 API 令牌请求 compat user.json，成功则写 success（绿点）。"""
+    from app.db.site_oper import SiteOper
+
+    started = datetime.now()
+    parsed, diag = _hxpt_fetch_user(site)
+    ok = bool(parsed)
+    seconds = max(0, int((datetime.now() - started).total_seconds()))
+    diag.update({"stage": "site_test", "domain": domain, "ok": ok, "seconds": seconds})
+    try:
+        if ok:
+            SiteOper().success(domain=domain, seconds=seconds)
+        else:
+            SiteOper().fail(domain)
+    except Exception:
+        diag["stat_error"] = traceback.format_exc()[-300:]
+    _record(diag, log=True)
+    if ok:
+        return True, "连接成功"
+    return False, str(diag.get("error") or diag.get("user_err") or "站点测试失败")
+
+
+# ---- 通用挂钩：搜索 / 搜索分页 / 站点测试 ----
+
+def _patched_search_torrents(self, site, keyword=None, mtype=None, cat=None, page=0):
+    if isinstance(site, dict) and _is_hxpt_site(site):
+        try:
+            return _hxpt_search(site, keyword=keyword, page=page)
+        except Exception:
+            _record({"stage": "search", "error": traceback.format_exc()[-800:]})
+            return []
+    orig = getattr(_patched_search_torrents, "_sitefix_orig", None)
+    if callable(orig):
+        return orig(self, site=site, keyword=keyword, mtype=mtype, cat=cat, page=page)
+    return []
+
+
+_patched_search_torrents._sitefix_patched = True
+
+
+async def _patched_async_search_torrents(self, site, keyword=None, mtype=None, cat=None, page=0):
+    if isinstance(site, dict) and _is_hxpt_site(site):
+        import asyncio
+        try:
+            return await asyncio.to_thread(_hxpt_search, site, keyword, page)
+        except Exception:
+            _record({"stage": "search_async", "error": traceback.format_exc()[-800:]})
+            return []
+    orig = getattr(_patched_async_search_torrents, "_sitefix_orig", None)
+    if callable(orig):
+        return await orig(self, site=site, keyword=keyword, mtype=mtype, cat=cat, page=page)
+    return []
+
+
+_patched_async_search_torrents._sitefix_patched = True
+
+_ORIG_GET_SEARCH_PAGE_SIZE = None
+
+
+def _patched_get_search_page_size(site, keyword=None):
+    if isinstance(site, dict) and _is_hxpt_site(site):
+        return 50
+    if callable(_ORIG_GET_SEARCH_PAGE_SIZE):
+        try:
+            return _ORIG_GET_SEARCH_PAGE_SIZE(site, keyword=keyword)
+        except TypeError:
+            try:
+                return _ORIG_GET_SEARCH_PAGE_SIZE(site)
+            except Exception:
+                return None
+        except Exception:
+            return None
+    return None
+
+
+def _patched_site_chain_test(self, url):
+    domain = ""
+    try:
+        from app.utils.string import StringUtils
+        domain = StringUtils.get_url_domain(url)
+    except Exception:
+        domain = _domain_only(url)
+    if domain and "hxpt." in domain.lower():
+        site = None
+        try:
+            sh = _get_sites_helper_cls()
+            if sh is not None:
+                site = sh().get_indexer(domain)
+        except Exception:
+            site = None
+        if not isinstance(site, dict):
+            site = {}
+        else:
+            site = dict(site)
+        # 合并数据库里的站点凭据/配置（get_indexer 未带 apikey 时兜底）
+        db = _site_db_payload(domain) or {}
+        for k in ("apikey", "token", "cookie", "ua", "proxy", "timeout", "url", "name", "pri", "downloader"):
+            if not site.get(k) and db.get(k) is not None:
+                site[k] = db.get(k)
+        site.setdefault("domain", domain)
+        if not site.get("url"):
+            site["url"] = f"https://www.{domain}/"
+        if _hxpt_token(site):
+            return _hxpt_test(domain, site)
+    orig = getattr(_patched_site_chain_test, "_sitefix_orig", None)
+    if callable(orig):
+        return orig(self, url)
+    return False, "站点测试不可用"
+
+
+_patched_site_chain_test._sitefix_patched = True
+
+
+def _resolve_plain_orig(cur):
+    """沿 *sitefix* 包装链回溯到非本插件的原始函数（用于 reload 后避免自我递归）。"""
+    seen = set()
+    cur = cur
+    while callable(cur) and id(cur) not in seen:
+        seen.add(id(cur))
+        if not getattr(cur, "_sitefix_patched", False):
+            return cur
+        nxt = getattr(cur, "_sitefix_orig", None)
+        if not callable(nxt) or nxt is cur:
+            return None
+        cur = nxt
+    return None
+
+
+def _install_patch(cls, attr: str, patched_fn) -> bool:
+    """把 cls.attr 替换为 patched_fn，并记录其原始函数（支持重复/reload 调用）。"""
+    try:
+        cur = getattr(cls, attr, None)
+        if cur is patched_fn:
+            return True
+        orig = _resolve_plain_orig(cur)
+        if orig is None:
+            return False
+        patched_fn._sitefix_orig = orig
+        setattr(cls, attr, patched_fn)
+        return getattr(cls, attr) is patched_fn
+    except Exception:
+        _record({"stage": "install_patch", "attr": attr, "error": traceback.format_exc()[-500:]})
+        return False
+
+
+def _apply_search_and_test_patch() -> dict:
+    """挂钩搜索/分页/站点测试，使好学改版后的 FluxTorrent 接口可用并恢复绿点。"""
+    global _ORIG_GET_SEARCH_PAGE_SIZE
+    out = {}
+    try:
+        from app.modules.indexer import IndexerModule
+    except Exception:
+        return {"error": traceback.format_exc()[-300:]}
+    out["search"] = _install_patch(IndexerModule, "search_torrents", _patched_search_torrents)
+    out["async_search"] = _install_patch(IndexerModule, "async_search_torrents", _patched_async_search_torrents)
+    # 静态方法：get_search_page_size
+    try:
+        cur = getattr(IndexerModule, "get_search_page_size", None)
+        if cur is not _patched_get_search_page_size:
+            orig = _resolve_plain_orig(cur)
+            if callable(orig):
+                _ORIG_GET_SEARCH_PAGE_SIZE = orig
+                IndexerModule.get_search_page_size = staticmethod(_patched_get_search_page_size)
+        out["page_size"] = getattr(IndexerModule, "get_search_page_size", None) is _patched_get_search_page_size
+    except Exception:
+        out["page_size_error"] = traceback.format_exc()[-300:]
+    try:
+        from app.chain.site import SiteChain
+        out["site_test"] = _install_patch(SiteChain, "test", _patched_site_chain_test)
+    except Exception:
+        out["site_test_error"] = traceback.format_exc()[-300:]
+    return out
+
+
+# ===========================================================================
 # Torr9 域名别名：让 SitesHelper 把 tr4ker.net 识别为支持的站点
 # ===========================================================================
 
@@ -1079,9 +1632,13 @@ def _call_original(self, site):
 
 
 def _patched_refresh_userdata(self, site):
-    """拦截 IndexerModule.refresh_userdata：三站走专用解析，其余站点透传给原始方法。"""
+    """拦截 IndexerModule.refresh_userdata：四站走专用解析，其余站点透传给原始方法。"""
     if isinstance(site, dict):
         try:
+            if _is_hxpt_site(site):
+                data, diag = _refresh_hxpt(site)
+                _record(diag)
+                return data
             if _is_emp_site(site):
                 data, diag = _refresh_empornium(site)
                 _record(diag)
@@ -1133,9 +1690,12 @@ def apply_patch() -> bool:
     if IndexerModule.refresh_userdata is not _patched_refresh_userdata:
         IndexerModule.refresh_userdata = _patched_refresh_userdata
     sites_ok = apply_sites_patch()
+    search_ok = _apply_search_and_test_patch()
     try:
         from app.log import logger
-        logger.info(f"SiteUserDataFix apply_patch hooked={IndexerModule.refresh_userdata is _patched_refresh_userdata} sites_patched={sites_ok}")
+        logger.info(
+            f"SiteUserDataFix apply_patch hooked={IndexerModule.refresh_userdata is _patched_refresh_userdata} "
+            f"sites_patched={sites_ok} search_patch={search_ok}")
     except Exception:
         pass
     return IndexerModule.refresh_userdata is _patched_refresh_userdata
@@ -1145,9 +1705,9 @@ apply_patch()
 
 
 class HdtTr4kerSiteFix(_PluginBase):
-    plugin_name = "站点用户数据解析修复（峨嵋派/核弹头/Torr9）"
-    plugin_desc = "适配峨嵋派、HD-Torrents(核弹头)、TR4KER/Torr9，修复上传/下载/分享率/积分/等级等数据"
-    plugin_version = "1.2.1"
+    plugin_name = "站点用户数据解析修复（峨嵋派/核弹头/Torr9/好学）"
+    plugin_desc = "适配峨嵋派、HD-Torrents(核弹头)、TR4KER/Torr9、好学(hxpt.org FluxTorrent)，修复上传/下载/分享率/积分/等级数据与好学搜索/站点测试"
+    plugin_version = "1.3.0"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "hdttr4kersitefix_"
     plugin_order = 1
@@ -1200,6 +1760,23 @@ class HdtTr4kerSiteFix(_PluginBase):
                     alias_probe = {"missing": True}
         except Exception:
             alias_probe = {"error": traceback.format_exc()[-500:]}
+        patches = {}
+        try:
+            from app.modules.indexer import IndexerModule as _IM
+            patches = {
+                "refresh_userdata": getattr(_IM, "refresh_userdata", None) is _patched_refresh_userdata,
+                "search_torrents": getattr(_IM, "search_torrents", None) is _patched_search_torrents,
+                "async_search_torrents": getattr(_IM, "async_search_torrents", None) is _patched_async_search_torrents,
+                "get_search_page_size": getattr(_IM, "get_search_page_size", None) is _patched_get_search_page_size,
+            }
+            try:
+                from app.chain.site import SiteChain as _SC
+                patches["site_chain_test"] = getattr(_SC, "test", None) is _patched_site_chain_test
+            except Exception:
+                patches["site_chain_test"] = False
+        except Exception:
+            pass
         return {"patched": hooked, "orig": orig_name, "sites_patched": sites_patched,
                 "sites_helper_file": helper_file, "alias_probe": alias_probe,
+                "patches": patches, "last_search": _LAST_SEARCH_DIAG,
                 "last_diag": _LAST_DIAG}
