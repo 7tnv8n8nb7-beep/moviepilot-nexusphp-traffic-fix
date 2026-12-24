@@ -1309,27 +1309,33 @@ def _patched_site_chain_test(self, url):
     except Exception:
         domain = _domain_only(url)
     if domain and "hxpt." in domain.lower():
-        site = None
         try:
-            sh = _get_sites_helper_cls()
-            if sh is not None:
-                site = sh().get_indexer(domain)
-        except Exception:
             site = None
-        if not isinstance(site, dict):
-            site = {}
-        else:
-            site = dict(site)
-        # 合并数据库里的站点凭据/配置（get_indexer 未带 apikey 时兜底）
-        db = _site_db_payload(domain) or {}
-        for k in ("apikey", "token", "cookie", "ua", "proxy", "timeout", "url", "name", "pri", "downloader"):
-            if not site.get(k) and db.get(k) is not None:
-                site[k] = db.get(k)
-        site.setdefault("domain", domain)
-        if not site.get("url"):
-            site["url"] = f"https://www.{domain}/"
-        if _hxpt_token(site):
-            return _hxpt_test(domain, site)
+            try:
+                sh = _get_sites_helper_cls()
+                if sh is not None:
+                    site = sh().get_indexer(domain)
+            except Exception:
+                site = None
+            if not isinstance(site, dict):
+                site = {}
+            else:
+                site = dict(site)
+            # 合并数据库里的站点凭据/配置（get_indexer 未带 apikey 时兜底）
+            db = _site_db_payload(domain) or {}
+            for k in ("apikey", "token", "cookie", "ua", "proxy", "timeout", "url", "name", "pri", "downloader"):
+                if not site.get(k) and db.get(k) is not None:
+                    site[k] = db.get(k)
+            site.setdefault("domain", domain)
+            if not site.get("url"):
+                site["url"] = f"https://www.{domain}/"
+            if _hxpt_token(site):
+                return _hxpt_test(domain, site)
+            _record({"stage": "site_test", "domain": domain, "error": "token_missing",
+                     "site_keys": sorted(str(k) for k in site.keys())})
+        except Exception:
+            _record({"stage": "site_test", "domain": domain, "error": traceback.format_exc()[-1500:]})
+            return False, "好学站点测试异常（已记录诊断）"
     orig = getattr(_patched_site_chain_test, "_sitefix_orig", None)
     if callable(orig):
         return orig(self, url)
@@ -1707,7 +1713,7 @@ apply_patch()
 class HdtTr4kerSiteFix(_PluginBase):
     plugin_name = "站点用户数据解析修复（峨嵋派/核弹头/Torr9/好学）"
     plugin_desc = "适配峨嵋派、HD-Torrents(核弹头)、TR4KER/Torr9、好学(hxpt.org FluxTorrent)，修复上传/下载/分享率/积分/等级数据与好学搜索/站点测试"
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "hdttr4kersitefix_"
     plugin_order = 1
