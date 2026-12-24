@@ -1,0 +1,13 @@
+{
+  "NexusphpTrafficFix": {
+    "name": "NexusPHP 流量解析修复",
+    "description": "适配新版 NexusPHP 统计卡片（info-stat），从用户详情表格补齐上传/下载量，修复 DStudio 等站点数据显示为 0",
+    "labels": "站点,数据修复,NexusPHP,DStudio",
+    "version": "1.0.0",
+    "author": "WorkBuddy",
+    "level": 1,
+    "history": {
+      "v1.0.0": "移植 MP v3 官方详情表格兜底解析逻辑，修复新版统计卡片下上传/下载量为 0"
+    }
+  }
+}
