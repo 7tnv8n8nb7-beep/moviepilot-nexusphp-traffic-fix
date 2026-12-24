@@ -78,6 +78,9 @@ apply_patch()
 class NexusphpTrafficFix(_PluginBase):
     plugin_name = "NexusPHP 流量解析修复"
     plugin_desc = "适配新版 NexusPHP 统计卡片，从用户详情表格补齐上传/下载量"
+    plugin_version = "1.0.1"
+    plugin_author = "WorkBuddy"
+    plugin_config_prefix = "nexusphptrafficfix_"
     plugin_order = 1
 
     def init_plugin(self, config: dict = None):
@@ -87,7 +90,28 @@ class NexusphpTrafficFix(_PluginBase):
         return True
 
     def get_api(self) -> list:
-        return []
+        return [
+            {"path": "/status", "endpoint": self.api_status, "methods": ["GET"],
+             "auth": "bear", "summary": "查看补丁状态"}
+        ]
 
-    def get_form(self) -> list:
-        return []
+    def get_form(self) -> tuple:
+        return [], {}
+
+    def api_status(self) -> dict:
+        info = {"patched": False, "detail": ""}
+        try:
+            from app.modules.indexer.parser.nexus_php import NexusPhpSiteUserInfo
+            fn = getattr(NexusPhpSiteUserInfo, "_fixup_traffic_info", None)
+            info["patched"] = bool(getattr(NexusPhpSiteUserInfo, "_traffic_fix_patched", False))
+            info["detail"] = getattr(fn, "__name__", str(fn))
+            info["module"] = getattr(fn, "__module__", "")
+        except Exception as e:
+            info["detail"] = f"import err: {e}"
+        try:
+            from app.helper.sites import SitesHelper
+            idx = SitesHelper().get_indexer("dstudio.me") or {}
+            info["schema"] = idx.get("schema")
+        except Exception as e:
+            info["schema_err"] = str(e)[:160]
+        return info
