@@ -9,5 +9,16 @@
     "history": {
       "v1.0.0": "移植 MP v3 官方详情表格兜底解析逻辑，修复新版统计卡片下上传/下载量为 0"
     }
+  },
+  "NexusphpTrafficFixV2": {
+    "name": "NexusPHP 流量解析修复 V2",
+    "description": "适配新版 NexusPHP 统计卡片，修复 DStudio 上传/下载量为 0",
+    "labels": "站点,数据修复,NexusPHP,DStudio",
+    "version": "1.0.6",
+    "author": "WorkBuddy",
+    "level": 1,
+    "history": {
+      "v1.0.6": "首页卡片 + 详情表格双路补读"
+    }
   }
 }
