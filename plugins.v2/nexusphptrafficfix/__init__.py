@@ -1,6 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-NexusPHP 新版统计卡片流量解析兜底修复（适配 MoviePilot v2.15.x）。
+NexusPHP 新版统计卡片流量解析修复（适配 MoviePilot v2.15.x）。
+
+DStudio 等站点改版后首页使用 info-stat 卡片，数值与单位被不同标签包住：
+  <span class="info-stat-label color_uploaded">上传量</span>
+  <span class="info-stat-value">10.550 <span class="info-stat-unit">TB</span></span>
+MP v2 的正则无法跨标签把数值和单位连起来，导致上传/下载量为 0。
+
+本插件同时补两处：
+1. _parse_user_traffic_info：增加 info-stat 卡片解析（首页即可读到）
+2. _fixup_traffic_info：增加详情表格兜底（MP v3 官方方案）
 """
 import re
 from typing import Optional
@@ -8,11 +17,22 @@ from typing import Optional
 from app.plugins import _PluginBase
 from app.utils.string import StringUtils
 
-_LAST_FIXUP = {}
+
+def _info_stat_value(html_text: str, label_cls: str, label: str) -> Optional[str]:
+    """从新版 info-stat 卡片读取「数值 + 单位」。"""
+    if not html_text:
+        return None
+    pat = (rf'<span class="info-stat-label\s+{re.escape(label_cls)}"[^>]*>\s*{label}\s*</span>'
+           rf'\s*<span class="info-stat-value">\s*([\d,.]+)\s*'
+           rf'(?:<span class="info-stat-unit">\s*([KMGTPI]i?B)\s*</span>)?')
+    m = re.search(pat, html_text, re.I | re.S)
+    if not m:
+        return None
+    return f"{m.group(1)} {m.group(2)}" if m.group(2) else m.group(1)
 
 
 def _traffic_table_value(html, field: str) -> Optional[str]:
-    """按单元格字段名读取数值，支持同格或相邻列布局，排除“实际”流量。"""
+    """从旧版详情表格按单元格字段名读取数值，排除“实际”流量。"""
     if html is None:
         return None
     for cell in html.xpath('//tr/td[not(.//td)]'):
@@ -30,35 +50,46 @@ def _traffic_table_value(html, field: str) -> Optional[str]:
     return None
 
 
-def _patched_fixup_traffic_info(self, html):
-    """从详情表格补读为零的流量、分享率和魔力值，非零值保持不变。"""
-    global _LAST_FIXUP
-    diag = {"site": getattr(self, "_site_name", "")}
-    if html is None:
-        diag["err"] = "html is None"
-    else:
-        try:
-            from lxml import etree
-            text = " ".join(html.xpath("string(.)").split())
-            diag["text_len"] = len(text)
-            i = text.find("上传量")
-            diag["snippet"] = text[max(0, i - 80):i + 200] if i >= 0 else "NO_上传量"
-            diag["cells"] = len(html.xpath('//tr/td[not(.//td)]'))
-        except Exception as e:
-            diag["diag_err"] = str(e)[:120]
-    up = _traffic_table_value(html, r"上[传傳]量?") if html is not None else None
-    dn = _traffic_table_value(html, r"下[载載]量?") if html is not None else None
-    diag["table_upload"] = up
-    diag["table_download"] = dn
-    diag["before_upload"] = self.upload
-    diag["before_download"] = self.download
+def _patched_parse_user_traffic_info(self, html_text: str):
+    """先走原始解析，再对新版 info-stat 卡片补读上传/下载量。"""
+    diag = {"site": getattr(self, "_site_name", ""), "stage": "traffic"}
+    self._orig_user_traffic_info(html_text)
+    diag["orig"] = [self.upload, self.download, self.ratio]
+    if not self.upload:
+        up = _info_stat_value(html_text, "color_uploaded", "上传量")
+        if up:
+            self.upload = self.num_filesize(up)
+            diag["card_upload"] = up
+    if not self.download:
+        dn = _info_stat_value(html_text, "color_downloaded", "下载量")
+        if dn:
+            self.download = self.num_filesize(dn)
+            diag["card_download"] = dn
+    diag["final"] = [self.upload, self.download, self.ratio]
+    try:
+        from app.modules.indexer.parser.nexus_php import NexusPhpSiteUserInfo
+        NexusPhpSiteUserInfo._LAST_FIXUP_DIAG = diag
+        from app.log import logger
+        logger.info(f"NexusphpTrafficFix 首页解析: {diag}")
+    except Exception:
+        pass
 
+
+def _patched_fixup_traffic_info(self, html):
+    """详情表格兜底：补读为零的流量、分享率和魔力值。"""
+    up = _traffic_table_value(html, r"上[传傳]量?")
+    dn = _traffic_table_value(html, r"下[载載]量?")
+    diag = {
+        "site": getattr(self, "_site_name", ""), "stage": "detail",
+        "table_upload": up, "table_download": dn,
+        "before": [self.upload, self.download, self.ratio],
+    }
     if not self.upload and up is not None:
         self.upload = self.num_filesize(up)
     if not self.download and dn is not None:
         self.download = self.num_filesize(dn)
     if not self.ratio:
-        ratio_text = _traffic_table_value(html, "分享率") if html is not None else None
+        ratio_text = _traffic_table_value(html, "分享率")
         if ratio_text is not None:
             self.ratio = StringUtils.str_float(ratio_text)
         else:
@@ -67,22 +98,21 @@ def _patched_fixup_traffic_info(self, html):
         bonus_text = html.xpath('//tr/td[text()="魔力值" or text()="猫粮"]/following-sibling::td[1]/text()') if html is not None else []
         if bonus_text:
             self.bonus = StringUtils.str_float(bonus_text[0].strip())
-    diag["after_upload"] = self.upload
-    diag["after_download"] = self.download
-    diag["after_ratio"] = self.ratio
-    _LAST_FIXUP = diag
+    diag["after"] = [self.upload, self.download, self.ratio]
     try:
+        from app.modules.indexer.parser.nexus_php import NexusPhpSiteUserInfo
+        NexusPhpSiteUserInfo._LAST_FIXUP_DIAG = diag
         from app.log import logger
-        logger.info(f"NexusphpTrafficFix 结果: {diag}")
+        logger.info(f"NexusphpTrafficFix 详情解析: {diag}")
     except Exception:
         pass
 
 
 def apply_patch() -> bool:
-    """给 NexusPhpSiteUserInfo 打上幂等补丁。"""
+    """给 NexusPhpSiteUserInfo 打上幂等补丁（每次重载都用最新版本覆盖）。"""
     try:
         from app.log import logger
-        from app.modules.indexer.parser.nexus_php import NexusPhpSiteUserInfo
+        from app.modules.indexer.parser.nexus_php import NexusPhpSiteUserInfo as C
     except Exception as e:
         try:
             from app.log import logger
@@ -90,13 +120,13 @@ def apply_patch() -> bool:
         except Exception:
             pass
         return False
-    if getattr(NexusPhpSiteUserInfo, "_traffic_fix_patched", False):
-        if getattr(NexusPhpSiteUserInfo, "_fixup_traffic_info", None) is not _patched_fixup_traffic_info:
-            NexusPhpSiteUserInfo._fixup_traffic_info = _patched_fixup_traffic_info
-        return True
-    NexusPhpSiteUserInfo._fixup_traffic_info = _patched_fixup_traffic_info
-    NexusPhpSiteUserInfo._traffic_fix_patched = True
-    logger.info("NexusphpTrafficFix 已修补 NexusPhpSiteUserInfo._fixup_traffic_info")
+    if not hasattr(C, "_orig_user_traffic_info"):
+        C._orig_user_traffic_info = C._parse_user_traffic_info
+        C._orig_fixup_traffic_info = C._fixup_traffic_info
+    C._parse_user_traffic_info = _patched_parse_user_traffic_info
+    C._fixup_traffic_info = _patched_fixup_traffic_info
+    C._traffic_fix_patched = True
+    logger.info("NexusphpTrafficFix 已修补 NexusPhpSiteUserInfo 流量解析")
     return True
 
 
@@ -105,8 +135,8 @@ apply_patch()
 
 class NexusphpTrafficFix(_PluginBase):
     plugin_name = "NexusPHP 流量解析修复"
-    plugin_desc = "适配新版 NexusPHP 统计卡片，从用户详情表格补齐上传/下载量"
-    plugin_version = "1.0.3"
+    plugin_desc = "适配新版 NexusPHP 统计卡片，补齐上传/下载量"
+    plugin_version = "1.0.4"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "nexusphptrafficfix_"
     plugin_order = 1
@@ -133,12 +163,14 @@ class NexusphpTrafficFix(_PluginBase):
         return [], {}
 
     def api_status(self) -> dict:
-        info = {"patched": False, "detail": "", "last_fixup": _LAST_FIXUP}
+        info = {"patched": False, "detail": "", "last_diag": None}
         try:
-            from app.modules.indexer.parser.nexus_php import NexusPhpSiteUserInfo
-            fn = getattr(NexusPhpSiteUserInfo, "_fixup_traffic_info", None)
-            info["patched"] = bool(getattr(NexusPhpSiteUserInfo, "_traffic_fix_patched", False))
-            info["detail"] = getattr(fn, "__name__", str(fn))
+            from app.modules.indexer.parser.nexus_php import NexusPhpSiteUserInfo as C
+            fn = getattr(C, "_fixup_traffic_info", None)
+            fn2 = getattr(C, "_parse_user_traffic_info", None)
+            info["patched"] = bool(getattr(C, "_traffic_fix_patched", False))
+            info["detail"] = [getattr(fn, "__name__", ""), getattr(fn2, "__name__", "")]
+            info["last_diag"] = getattr(C, "_LAST_FIXUP_DIAG", None)
             info["module"] = getattr(fn, "__module__", "")
         except Exception as e:
             info["detail"] = f"import err: {e}"
