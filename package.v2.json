@@ -64,5 +64,16 @@
     "history": {
       "v1.1.0": "扫描 sys.modules 全量修补 NexusPhp schema，兼容 info-stat 卡片 + 详情表格双路补读"
     }
+  },
+  "EmporniumSiteFix": {
+    "name": "峨嵋派站点数据解析修复",
+    "description": "适配 empornium.sx 魔改 Gazelle 页面，读取上传/下载/分享率/Credits/等级/注册时间",
+    "labels": "站点,数据修复,Gazelle,峨嵋派",
+    "version": "1.0.0",
+    "author": "WorkBuddy",
+    "level": 1,
+    "history": {
+      "v1.0.0": "挂钩 IndexerModule.refresh_userdata，针对峨嵋派解析 userinfo_stats 与 user.php 用户页"
+    }
   }
 }
