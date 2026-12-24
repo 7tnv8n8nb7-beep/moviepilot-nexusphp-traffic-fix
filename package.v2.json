@@ -42,5 +42,16 @@
     "history": {
       "v1.0.8": "修正 app.helper.module 路径，直接修补 IndexerModule 运行时 schema 类"
     }
+  },
+  "NexusphpTrafficFixV5": {
+    "name": "NexusPHP 流量解析修复 V5",
+    "description": "修补运行中模块管理器的 NexusPhp schema 类并挂钩模块重载，修复 DStudio 上传/下载量为 0",
+    "labels": "站点,数据修复,NexusPHP,DStudio",
+    "version": "1.0.9",
+    "author": "WorkBuddy",
+    "level": 1,
+    "history": {
+      "v1.0.9": "遍历 ModuleManager 运行中模块补丁 _site_schemas；hook ModuleHelper.load"
+    }
   }
 }
