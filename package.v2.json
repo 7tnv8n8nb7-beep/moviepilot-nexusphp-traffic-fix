@@ -20,5 +20,16 @@
     "history": {
       "v1.0.6": "首页卡片 + 详情表格双路补读"
     }
+  },
+  "NexusphpTrafficFixV3": {
+    "name": "NexusPHP 流量解析修复 V3",
+    "description": "挂钩模块 reload 防止补丁失效，适配新版 NexusPHP 统计卡片，修复 DStudio 上传/下载量为 0",
+    "labels": "站点,数据修复,NexusPHP,DStudio",
+    "version": "1.0.7",
+    "author": "WorkBuddy",
+    "level": 1,
+    "history": {
+      "v1.0.7": "挂钩 ModuleHelper.load 抵消 importlib.reload；info-stat 卡片 + 详情表格双路补读"
+    }
   }
 }
