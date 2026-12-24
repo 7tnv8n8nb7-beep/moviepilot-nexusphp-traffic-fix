@@ -31,5 +31,16 @@
     "history": {
       "v1.0.7": "挂钩 ModuleHelper.load 抵消 importlib.reload；info-stat 卡片 + 详情表格双路补读"
     }
+  },
+  "NexusphpTrafficFixV4": {
+    "name": "NexusPHP 流量解析修复 V4",
+    "description": "修正 ModuleHelper 导入路径，挂钩模块 reload 并给运行时 NexusPhp schema 打补丁，修复 DStudio 上传/下载量为 0",
+    "labels": "站点,数据修复,NexusPHP,DStudio",
+    "version": "1.0.8",
+    "author": "WorkBuddy",
+    "level": 1,
+    "history": {
+      "v1.0.8": "修正 app.helper.module 路径，直接修补 IndexerModule 运行时 schema 类"
+    }
   }
 }
