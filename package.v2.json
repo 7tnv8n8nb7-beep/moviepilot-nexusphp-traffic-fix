@@ -53,5 +53,16 @@
     "history": {
       "v1.0.9": "遍历 ModuleManager 运行中模块补丁 _site_schemas；hook ModuleHelper.load"
     }
+  },
+  "NexusphpTrafficFixV6": {
+    "name": "NexusPHP 流量解析修复 V6",
+    "description": "全局扫描已加载模块修补 NexusPhp schema 并挂钩 reload，适配新版统计卡片，修复 DStudio 上传/下载量为 0",
+    "labels": "站点,数据修复,NexusPHP,DStudio",
+    "version": "1.1.0",
+    "author": "WorkBuddy",
+    "level": 1,
+    "history": {
+      "v1.1.0": "扫描 sys.modules 全量修补 NexusPhp schema，兼容 info-stat 卡片 + 详情表格双路补读"
+    }
   }
 }
