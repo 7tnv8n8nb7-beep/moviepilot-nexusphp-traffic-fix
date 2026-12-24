@@ -156,12 +156,18 @@ def _parse_join_at(value) -> Optional[str]:
         return s
 
 
-def _http_get(url: str, site: dict, timeout: int = 30, accept: str = None, extra_headers: dict = None):
-    """使用 MP 的 RequestUtils 抓取页面/接口，返回 (status, text)。"""
-    from app.utils.http import RequestUtils
-    from app.core.config import settings
+def _http_get_ex(url: str, site: dict, timeout: int = 30, accept: str = None, extra_headers: dict = None,
+                 use_proxy: Optional[bool] = None):
+    """使用 MP 的 RequestUtils 抓取页面/接口，返回 (status, text, err)。"""
+    try:
+        from app.utils.http import RequestUtils
+        from app.core.config import settings
+    except Exception:
+        return None, "", "import_error"
 
-    proxies = getattr(settings, "PROXY", None) if site.get("proxy") else None
+    if use_proxy is None:
+        use_proxy = bool(site.get("proxy"))
+    proxies = getattr(settings, "PROXY", None) if use_proxy else None
     headers = {
         "User-Agent": site.get("ua") or DEFAULT_UA,
         "Accept": accept or "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -176,12 +182,24 @@ def _http_get(url: str, site: dict, timeout: int = 30, accept: str = None, extra
             proxies=proxies,
             headers=headers,
         ).get_res(url=url)
-    except Exception:
-        return None, ""
+    except Exception as e:
+        return None, "", f"{type(e).__name__}: {str(e)[:180]}"
     if res is None:
-        return None, ""
+        return None, "", "res=None(连接失败/超时/DNS/代理异常，RequestUtils 未返回响应)"
     status = getattr(res, "status_code", None)
-    return status, (res.text or "")
+    err = None
+    if status is None or (isinstance(status, int) and status >= 400):
+        try:
+            snippet = re.sub(r"\s+", " ", (res.text or ""))[:160]
+        except Exception:
+            snippet = ""
+        err = f"HTTP {status}: {snippet}" if snippet else f"HTTP {status}"
+    return status, (res.text or ""), err
+
+
+def _http_get(url: str, site: dict, timeout: int = 30, accept: str = None, extra_headers: dict = None):
+    status, text, _err = _http_get_ex(url, site, timeout=timeout, accept=accept, extra_headers=extra_headers)
+    return status, text
 
 
 # ===========================================================================
@@ -705,15 +723,29 @@ def _tr4ker_base_candidates(site: dict) -> list:
 
 
 def _tr4ker_try_base(base_url: str, site: dict) -> tuple:
-    """对单个基地址尝试 GET /api/me，返回 (parsed, info)。"""
+    """对单个基地址尝试 GET /api/me，返回 (parsed, info)。代理失败时自动直连重试一次。"""
     info = {"base": base_url}
-    status, body = _http_get(
-        urljoin(base_url, "api/me"), site, timeout=20,
-        accept="application/json, text/plain, */*",
-        extra_headers={"X-Requested-With": "XMLHttpRequest", "Referer": base_url},
+    api_url = urljoin(base_url, "api/me")
+    extra = {"X-Requested-With": "XMLHttpRequest", "Referer": base_url}
+    status, body, err = _http_get_ex(
+        api_url, site, timeout=20,
+        accept="application/json, text/plain, */*", extra_headers=extra,
     )
+    if status is None and site.get("proxy"):
+        status2, body2, err2 = _http_get_ex(
+            api_url, site, timeout=20, use_proxy=False,
+            accept="application/json, text/plain, */*", extra_headers=extra,
+        )
+        info["me_direct_status"] = status2
+        info["me_direct_len"] = len(body2 or "")
+        if err2:
+            info["me_direct_err"] = err2
+        if status2 is not None:
+            status, body, err = status2, body2, err2
     info["me_status"] = status
     info["me_len"] = len(body or "")
+    if err:
+        info["me_err"] = err
     payload = None
     if body:
         try:
@@ -771,9 +803,18 @@ def _refresh_tr4ker(site: dict) -> tuple:
     if not _tr4ker_meaningful(parsed):
         diag["me_error"] = "GET /api/me 未返回有效 JSON（可能未登录/Cookie 失效或站点不可达）"
         try:
-            hst, home_html = _http_get(primary_base, site, timeout=20)
+            hst, home_html, herr = _http_get_ex(primary_base, site, timeout=20)
+            if hst is None and site.get("proxy"):
+                hst2, home_html2, herr2 = _http_get_ex(primary_base, site, timeout=20, use_proxy=False)
+                diag["home_direct_status"] = hst2
+                if hst2 is not None:
+                    hst, home_html, herr = hst2, home_html2, herr2
+                elif herr2:
+                    diag["home_direct_err"] = herr2
             diag["home_status"] = hst
             diag["home_len"] = len(home_html or "")
+            if herr:
+                diag["home_err"] = herr
             if home_html:
                 parsed = _parse_tr4ker_dom_fallback(home_html, diag) or parsed
         except Exception:
@@ -1106,7 +1147,7 @@ apply_patch()
 class HdtTr4kerSiteFix(_PluginBase):
     plugin_name = "站点用户数据解析修复（峨嵋派/核弹头/Torr9）"
     plugin_desc = "适配峨嵋派、HD-Torrents(核弹头)、TR4KER/Torr9，修复上传/下载/分享率/积分/等级等数据"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "hdttr4kersitefix_"
     plugin_order = 1
