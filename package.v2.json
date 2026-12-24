@@ -80,12 +80,13 @@
     "name": "站点用户数据解析修复（峨嵋派/核弹头/Torr9）",
     "description": "适配峨嵋派(魔改 Gazelle)、HD-Torrents 核弹头(TBDev)、TR4KER/Torr9(Laravel /api/me)，修复上传/下载/分享率/积分/等级等数据",
     "labels": "站点,数据修复,峨嵋派,HD-Torrents,核弹头,Torr9,TR4KER",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "author": "WorkBuddy",
     "level": 1,
     "history": {
       "v1.0.0": "核弹头解析首页统计条 + usercp.php 用户面板；Torr9/TR4KER 调用 /api/me 并支持 DOM 兜底",
-      "v1.1.0": "合并峨嵋派解析为统一插件，单钩子分发并保存原始方法到类属性，避免多插件重载递归"
+      "v1.1.0": "合并峨嵋派解析为统一插件，单钩子分发并保存原始方法到类属性，避免多插件重载递归",
+      "v1.1.1": "修复原始方法回溯：沿旧包装函数 __globals__['_ORIG_REFRESH'] 找回真正的原始 refresh_userdata"
     }
   }
 }
