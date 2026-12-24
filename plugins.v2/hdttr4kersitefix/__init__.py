@@ -11,13 +11,14 @@
 原始 refresh_userdata 保存在 IndexerModule._site_userdata_orig_refresh（类属性），
 用于其余站点透传，避免多个插件互相包装或模块 reload 后递归/失效。
 """
+import inspect
 import json
 import re
 import sys
 import traceback
 from datetime import datetime
 from typing import Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from app.plugins import _PluginBase
 from app.utils.string import StringUtils
@@ -26,6 +27,8 @@ _LAST_DIAG = {}
 DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 _ORIG_ATTR = "_site_userdata_orig_refresh"
+_TR4KER_ALIASES = ("tr4ker.net", "www.tr4ker.net", "tr4cker.net", "www.tr4cker.net")
+_TR4KER_CANONS = ("torr9.net", "www.torr9.net")
 
 _UNIT_MULT = {
     "B": 1,
@@ -672,20 +675,45 @@ def _parse_tr4ker_dom_fallback(html_text: str, diag: dict) -> dict:
     return out
 
 
-def _refresh_tr4ker(site: dict) -> tuple:
-    diag = {"stage": "refresh", "site": site.get("name"), "domain": site.get("domain"), "adapter": "tr4ker"}
-    base_url = site.get("url") or "https://tr4ker.net/"
-    if not base_url.endswith("/"):
-        base_url += "/"
+def _tr4ker_base_candidates(site: dict) -> list:
+    """TR4KER 域名迁移（tr4ker.net <-> torr9.net）：主域名失败时自动尝试另一个。"""
+    raw = str(site.get("url") or "").strip()
+    if raw and "://" not in raw:
+        raw = "https://" + raw
+    if not raw:
+        raw = "https://tr4ker.net/"
+    if not raw.endswith("/"):
+        raw += "/"
+    cands = [raw]
+    try:
+        p = urlparse(raw)
+        host = (p.hostname or "").lower()
+        alt = None
+        if "tr4ker" in host or "tr4cker" in host:
+            alt = "torr9.net"
+        elif "torr9" in host:
+            alt = "tr4ker.net"
+        if alt:
+            cands.append(f"{p.scheme or 'https'}://{alt}/")
+    except Exception:
+        pass
+    out = []
+    for c in cands:
+        if c not in out:
+            out.append(c)
+    return out
 
-    parsed = {}
+
+def _tr4ker_try_base(base_url: str, site: dict) -> tuple:
+    """对单个基地址尝试 GET /api/me，返回 (parsed, info)。"""
+    info = {"base": base_url}
     status, body = _http_get(
-        urljoin(base_url, "api/me"), site, timeout=30,
+        urljoin(base_url, "api/me"), site, timeout=20,
         accept="application/json, text/plain, */*",
         extra_headers={"X-Requested-With": "XMLHttpRequest", "Referer": base_url},
     )
-    diag["me_status"] = status
-    diag["me_len"] = len(body or "")
+    info["me_status"] = status
+    info["me_len"] = len(body or "")
     payload = None
     if body:
         try:
@@ -695,13 +723,55 @@ def _refresh_tr4ker(site: dict) -> tuple:
                 payload = json.loads(body.strip().lstrip("\ufeff"))
             except Exception:
                 payload = None
+    parsed = {}
     if isinstance(payload, dict):
-        parsed = _parse_tr4ker_me(payload, diag)
+        local_diag = {}
+        parsed = _parse_tr4ker_me(payload, local_diag)
+        info["me_keys"] = local_diag.get("me_keys")
+        info["me_parsed"] = local_diag.get("me_parsed")
+    elif body:
+        info["me_head"] = re.sub(r"\s+", " ", body)[:220]
+    return parsed, info
 
-    if not parsed or (parsed.get("upload") is None and parsed.get("bonus") is None and not parsed.get("username")):
+
+def _tr4ker_meaningful(parsed: dict) -> bool:
+    return any(parsed.get(k) is not None for k in ("upload", "download", "ratio", "bonus", "username", "user_level"))
+
+
+def _refresh_tr4ker(site: dict) -> tuple:
+    diag = {"stage": "refresh", "site": site.get("name"), "domain": site.get("domain"), "adapter": "tr4ker"}
+    parsed = {}
+    attempts = []
+    primary_base = None
+    for base_url in _tr4ker_base_candidates(site):
+        if primary_base is None:
+            primary_base = base_url
+        try:
+            cur_parsed, info = _tr4ker_try_base(base_url, site)
+        except Exception:
+            cur_parsed, info = {}, {"base": base_url, "error": traceback.format_exc()[-300:]}
+        attempts.append(info)
+        if _tr4ker_meaningful(cur_parsed):
+            parsed = cur_parsed
+            break
+        if not parsed and cur_parsed:
+            parsed = cur_parsed
+    diag["attempts"] = attempts
+    if attempts:
+        first = attempts[0]
+        diag["me_status"] = first.get("me_status")
+        diag["me_len"] = first.get("me_len")
+        if first.get("me_keys"):
+            diag["me_keys"] = first.get("me_keys")
+        if first.get("me_parsed"):
+            diag["me_parsed"] = first.get("me_parsed")
+        if first.get("me_head"):
+            diag["me_head"] = first.get("me_head")
+
+    if not _tr4ker_meaningful(parsed):
         diag["me_error"] = "GET /api/me 未返回有效 JSON（可能未登录/Cookie 失效或站点不可达）"
         try:
-            hst, home_html = _http_get(base_url, site)
+            hst, home_html = _http_get(primary_base, site, timeout=20)
             diag["home_status"] = hst
             diag["home_len"] = len(home_html or "")
             if home_html:
@@ -734,6 +804,197 @@ def _refresh_tr4ker(site: dict) -> tuple:
         "ratio", "bonus", "seeding", "leeching")}
     diag["success"] = True
     return _build_site_userdata(site, parsed), diag
+
+
+# ===========================================================================
+# Torr9 域名别名：让 SitesHelper 把 tr4ker.net 识别为支持的站点
+# ===========================================================================
+
+def _domain_only(value) -> str:
+    s = str(value or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        try:
+            s = urlparse(s).netloc or s
+        except Exception:
+            pass
+    return s.split("/")[0].split(":")[0].strip(".")
+
+
+def _is_tr4ker_alias(domain) -> bool:
+    return _domain_only(domain) in _TR4KER_ALIASES
+
+
+def _get_sites_helper_cls():
+    try:
+        from app.helper.sites import SitesHelper as _SH
+        if isinstance(_SH, type):
+            return _SH
+    except Exception:
+        pass
+    try:
+        for mod in list(sys.modules.values()):
+            try:
+                cls = getattr(mod, "SitesHelper", None)
+            except Exception:
+                continue
+            if isinstance(cls, type):
+                return cls
+    except Exception:
+        pass
+    return None
+
+
+def _site_db_payload(domain: str) -> dict:
+    """读取 MP 数据库中该站点的完整配置（Cookie/UA/代理等），用于合并到别名索引器。"""
+    try:
+        from app.db.site_oper import SiteOper
+        oper = SiteOper()
+        rec = None
+        for meth in ("get_by_domain", "get_site_by_domain", "get_site"):
+            fn = getattr(oper, meth, None)
+            if not callable(fn):
+                continue
+            try:
+                rec = fn(domain)
+            except TypeError:
+                try:
+                    rec = fn(domain=domain)
+                except Exception:
+                    rec = None
+            except Exception:
+                rec = None
+            if rec is not None:
+                break
+        if rec is None:
+            return {}
+        for conv in ("model_dump", "dict"):
+            fn = getattr(rec, conv, None)
+            if callable(fn):
+                try:
+                    d = dict(fn())
+                    if d:
+                        return d
+                except Exception:
+                    pass
+        out = {}
+        for k in ("name", "domain", "url", "pri", "rss", "cookie", "ua", "apikey", "token",
+                  "proxy", "public", "note", "timeout", "limit_interval", "limit_count",
+                  "limit_seconds", "is_active", "downloader"):
+            try:
+                out[k] = getattr(rec, k, None)
+            except Exception:
+                pass
+        return out
+    except Exception:
+        return {}
+
+
+def _alias_indexer_entry(base: dict, domain: str) -> dict:
+    entry = dict(base) if isinstance(base, dict) else {}
+    db = _site_db_payload(domain)
+    for k, v in db.items():
+        if v is None:
+            continue
+        if k in ("id", "schema", "parser", "category", "language", "result_num"):
+            continue  # 保留索引器定义本身的字段
+        if isinstance(v, str) and not v.strip():
+            continue
+        entry[k] = v
+    entry["domain"] = domain
+    entry["url"] = db.get("url") or ("https://" + domain + "/")
+    entry["name"] = db.get("name") or entry.get("name") or "Torr9"
+    entry.setdefault("id", "torr9")
+    if not entry.get("schema"):
+        entry["schema"] = "Torr9"
+    return entry
+
+
+def _patched_get_indexer(self, domain, *args, **kwargs):
+    cls = type(self)
+    orig = getattr(cls, "_sitefix_orig_get_indexer", None)
+    d = _domain_only(domain)
+    if orig is not None and _is_tr4ker_alias(d):
+        base = None
+        for canon in _TR4KER_CANONS:
+            try:
+                base = orig(self, canon, *args, **kwargs)
+            except Exception:
+                base = None
+            if isinstance(base, dict):
+                break
+        try:
+            return _alias_indexer_entry(base or {}, d)
+        except Exception:
+            return base
+    if orig is not None:
+        return orig(self, domain, *args, **kwargs)
+    return None
+
+
+async def _patched_async_get_indexer(self, domain, *args, **kwargs):
+    cls = type(self)
+    orig = getattr(cls, "_sitefix_orig_async_get_indexer", None)
+    d = _domain_only(domain)
+    if orig is not None and _is_tr4ker_alias(d):
+        base = None
+        for canon in _TR4KER_CANONS:
+            try:
+                base = orig(self, canon, *args, **kwargs)
+                if inspect.isawaitable(base):
+                    base = await base
+            except Exception:
+                base = None
+            if isinstance(base, dict):
+                break
+        try:
+            return _alias_indexer_entry(base or {}, d)
+        except Exception:
+            return base
+    if orig is not None:
+        res = orig(self, domain, *args, **kwargs)
+        if inspect.isawaitable(res):
+            res = await res
+        return res
+    return None
+
+
+def apply_sites_patch() -> bool:
+    """挂钩 SitesHelper.get_indexer / async_get_indexer：tr4ker.net 别名 -> torr9.net 定义 + 本站配置。"""
+    sh = _get_sites_helper_cls()
+    if sh is None:
+        return False
+    try:
+        cur = getattr(sh, "get_indexer", None)
+        if callable(cur):
+            if getattr(cur, "_sitefix_wrapper", False):
+                orig = getattr(cur, "_sitefix_orig", None)
+            else:
+                orig = cur
+            if orig is not None and orig is not _patched_get_indexer:
+                setattr(sh, "_sitefix_orig_get_indexer", orig)
+            sh.get_indexer = _patched_get_indexer
+            _patched_get_indexer._sitefix_orig = getattr(sh, "_sitefix_orig_get_indexer", None)
+        cur_a = getattr(sh, "async_get_indexer", None)
+        if callable(cur_a):
+            if getattr(cur_a, "_sitefix_wrapper", False):
+                orig_a = getattr(cur_a, "_sitefix_orig", None)
+            else:
+                orig_a = cur_a
+            if orig_a is not None and orig_a is not _patched_async_get_indexer:
+                setattr(sh, "_sitefix_orig_async_get_indexer", orig_a)
+            sh.async_get_indexer = _patched_async_get_indexer
+            _patched_async_get_indexer._sitefix_orig = getattr(sh, "_sitefix_orig_async_get_indexer", None)
+        _patched_get_indexer._sitefix_wrapper = True
+        _patched_async_get_indexer._sitefix_wrapper = True
+        return getattr(sh, "get_indexer", None) is _patched_get_indexer
+    except Exception:
+        try:
+            _record({"stage": "sites_patch", "error": traceback.format_exc()[-800:]})
+        except Exception:
+            pass
+        return False
 
 
 # ===========================================================================
@@ -830,9 +1091,10 @@ def apply_patch() -> bool:
             setattr(IndexerModule, _ORIG_ATTR, fixed)
     if IndexerModule.refresh_userdata is not _patched_refresh_userdata:
         IndexerModule.refresh_userdata = _patched_refresh_userdata
+    sites_ok = apply_sites_patch()
     try:
         from app.log import logger
-        logger.info(f"SiteUserDataFix apply_patch hooked={IndexerModule.refresh_userdata is _patched_refresh_userdata}")
+        logger.info(f"SiteUserDataFix apply_patch hooked={IndexerModule.refresh_userdata is _patched_refresh_userdata} sites_patched={sites_ok}")
     except Exception:
         pass
     return IndexerModule.refresh_userdata is _patched_refresh_userdata
@@ -844,7 +1106,7 @@ apply_patch()
 class HdtTr4kerSiteFix(_PluginBase):
     plugin_name = "站点用户数据解析修复（峨嵋派/核弹头/Torr9）"
     plugin_desc = "适配峨嵋派、HD-Torrents(核弹头)、TR4KER/Torr9，修复上传/下载/分享率/积分/等级等数据"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "hdttr4kersitefix_"
     plugin_order = 1
@@ -879,4 +1141,24 @@ class HdtTr4kerSiteFix(_PluginBase):
         except Exception:
             hooked = False
             orig_name = None
-        return {"patched": hooked, "orig": orig_name, "last_diag": _LAST_DIAG}
+        sh = _get_sites_helper_cls()
+        sites_patched = bool(sh is not None and getattr(sh, "get_indexer", None) is _patched_get_indexer)
+        helper_file = None
+        alias_probe = None
+        try:
+            if sh is not None:
+                helper_file = inspect.getsourcefile(sh)
+                entry = sh().get_indexer("tr4ker.net")
+                if isinstance(entry, dict):
+                    alias_probe = {k: entry.get(k) for k in (
+                        "id", "name", "domain", "url", "schema", "parser", "public", "proxy")}
+                    alias_probe["has_cookie"] = bool(entry.get("cookie"))
+                    alias_probe["has_apikey"] = bool(entry.get("apikey"))
+                    alias_probe["keys"] = sorted(str(k) for k in entry.keys())[:40]
+                else:
+                    alias_probe = {"missing": True}
+        except Exception:
+            alias_probe = {"error": traceback.format_exc()[-500:]}
+        return {"patched": hooked, "orig": orig_name, "sites_patched": sites_patched,
+                "sites_helper_file": helper_file, "alias_probe": alias_probe,
+                "last_diag": _LAST_DIAG}
