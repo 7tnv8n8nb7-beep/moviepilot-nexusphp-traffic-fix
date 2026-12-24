@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-核弹头（HD-Torrents / hd-torrents.org）与 Torr9（TR4KER / tr4ker.net）站点用户数据解析修复。
+站点用户数据解析修复（MoviePilot v2.15.x）：
+  1) 峨嵋派 empornium.sx —— 魔改 Gazelle，首页 header 统计块 + user.php 用户页 + 做种列表页
+  2) 核弹头 hd-torrents.org —— TBDev，首页 Welcome back/Rank/Ratio/↑↓流量/Bonus +
+     usercp.php?uid= 用户面板（Uploaded/Downloaded/Joined on/Seed Bonus Points）
+  3) Torr9 / TR4KER tr4ker.net —— Laravel SPA，GET /api/me（uploaded/bonus_upload/
+     downloaded/bonus_download/money 等），并支持首页 DOM 兜底
 
-1) 核弹头：TBDev 架构，MP 内置解析器把论坛帖里的用户名当成了登录用户，上传/下载/分享率全为 0。
-   本插件读取首页的 Welcome back/Rank/Ratio/↑↓ 流量/Seed/Leech/Bonus Points，
-   再读取 usercp.php?uid=<uid> 用户面板补齐 Uploaded/Downloaded/Joined on/Seed Bonus Points。
-
-2) Torr9（已合并迁移为 TR4KER）：Laravel SPA，Cookie 为 TR4KER_session。
-   站点自身接口 GET /api/me 返回 JSON（uploaded / bonus_upload / downloaded / bonus_download / money 等），
-   本插件用站点 Cookie 调用该接口并解析为 SiteUserData。
+实现方式：挂钩 IndexerModule.refresh_userdata，按站点域名分发给对应解析器。
+原始 refresh_userdata 保存在 IndexerModule._site_userdata_orig_refresh（类属性），
+用于其余站点透传，避免多个插件互相包装或模块 reload 后递归/失效。
 """
 import json
 import re
+import sys
 import traceback
 from datetime import datetime
 from typing import Optional
@@ -21,9 +23,9 @@ from app.plugins import _PluginBase
 from app.utils.string import StringUtils
 
 _LAST_DIAG = {}
-_ORIG_REFRESH = None
 DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+_ORIG_ATTR = "_site_userdata_orig_refresh"
 
 _UNIT_MULT = {
     "B": 1,
@@ -41,7 +43,7 @@ def _record(diag: dict):
     _LAST_DIAG = diag
     try:
         from app.log import logger
-        logger.info(f"HdtTr4kerSiteFix: {diag}")
+        logger.info(f"SiteUserDataFix: {diag}")
     except Exception:
         pass
 
@@ -100,6 +102,26 @@ def _to_float(value) -> float:
             return 0.0
 
 
+def _to_int(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    s = str(value or "").strip()
+    if not s:
+        return 0
+    m = re.fullmatch(r"([\d,]+)\s*bytes", s, re.I)
+    if m:
+        return int(m.group(1).replace(",", ""))
+    try:
+        return int(float(s.replace(",", "")))
+    except Exception:
+        try:
+            return int(StringUtils.num_filesize(s) or 0)
+        except Exception:
+            return 0
+
+
 def _to_int_num(value) -> int:
     if value is None or isinstance(value, bool):
         return 0
@@ -119,7 +141,8 @@ def _parse_join_at(value) -> Optional[str]:
     if not s:
         return None
     for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y",
-                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                "%b %d %Y, %H:%M", "%B %d %Y, %H:%M", "%b %d %Y %H:%M"):
         try:
             return datetime.strptime(s, fmt).strftime("%Y-%m-%d %H:%M:%S")
         except Exception:
@@ -155,13 +178,208 @@ def _http_get(url: str, site: dict, timeout: int = 30, accept: str = None, extra
     if res is None:
         return None, ""
     status = getattr(res, "status_code", None)
-    text = res.text or ""
-    return status, text
+    return status, (res.text or "")
 
 
-# ---------------------------------------------------------------------------
-# 核弹头 HD-Torrents
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 1) 峨嵋派 empornium.sx（魔改 Gazelle）
+# ===========================================================================
+
+def _bytes_from_title(title: Optional[str]) -> Optional[int]:
+    if not title:
+        return None
+    m = re.search(r"([\d,]+)\s*bytes", title, re.I)
+    if m:
+        return int(m.group(1).replace(",", ""))
+    m = re.fullmatch(r"\s*([\d.]+\s*[KMGTPE]?i?B)\s*", title, re.I)
+    if m:
+        try:
+            return int(StringUtils.num_filesize(m.group(1)) or 0)
+        except Exception:
+            return None
+    return None
+
+
+def _parse_emp_home_page(html_text: str, diag: dict) -> dict:
+    out = {}
+    html = _lxml_html(html_text)
+    if html is None:
+        diag["home_error"] = "html parse failed"
+        return out
+
+    links = html.xpath('//a[contains(@href,"user.php?id=") and contains(@class,"username")]')
+    if not links:
+        links = html.xpath('//a[contains(@href,"user.php?id=")]')
+    for a in links:
+        href = a.get("href") or ""
+        m = re.search(r"user\.php\?id=(\d+)", href)
+        name = _text(a)
+        if m and name:
+            out["userid"] = m.group(1)
+            out["username"] = name
+            break
+
+    def _stat_by_kind(kind: str):
+        anchors = html.xpath(
+            f'//a[contains(@href,"type={kind}")]/parent::td/following-sibling::td[1]')
+        if not anchors:
+            return None, None
+        cell = anchors[0]
+        titles = cell.xpath('.//span/@title')
+        if titles:
+            b = _bytes_from_title(titles[0])
+            if b is not None:
+                return b, titles[0]
+        txt = _text(cell)
+        m = re.search(r"([\d,.]+\s*[KMGTPE]?i?B)", txt)
+        if m:
+            try:
+                return int(StringUtils.num_filesize(m.group(1)) or 0), m.group(0)
+            except Exception:
+                return None, txt
+        return None, txt or None
+
+    up, up_raw = _stat_by_kind("seeding")
+    dn, dn_raw = _stat_by_kind("leeching")
+    out["upload"] = up
+    out["download"] = dn
+    diag["home_upload_raw"] = up_raw
+    diag["home_download_raw"] = dn_raw
+
+    credits = html.xpath('//span[@id="stats_credits"]/text()')
+    if credits:
+        out["bonus"] = _to_float(credits[0])
+    return out
+
+
+def _parse_emp_user_page(html_text: str, diag: dict) -> dict:
+    out = {}
+    html = _lxml_html(html_text)
+    if html is None:
+        diag["user_error"] = "html parse failed"
+        return out
+    li_texts = []
+    for li in html.xpath("//li"):
+        t = _text(li)
+        if t:
+            li_texts.append(t)
+    for t in li_texts:
+        if t.startswith("Uploaded:") and out.get("upload") is None:
+            m = re.match(r"Uploaded:\s*([\d,.]+\s*[KMGTPE]?i?B)", t, re.I)
+            if m:
+                try:
+                    out["upload"] = int(StringUtils.num_filesize(m.group(1)) or 0)
+                except Exception:
+                    pass
+        elif t.startswith("Downloaded:") and out.get("download") is None:
+            m = re.match(r"Downloaded:\s*([\d,.]+\s*[KMGTPE]?i?B)", t, re.I)
+            if m:
+                try:
+                    out["download"] = int(StringUtils.num_filesize(m.group(1)) or 0)
+                except Exception:
+                    pass
+        elif t.startswith("Ratio:") and out.get("ratio") is None:
+            m = re.match(r"Ratio:\s*(.+)", t)
+            if m:
+                val = m.group(1).strip()
+                if "∞" in val or "inf" in val.lower():
+                    out["ratio"] = None
+                else:
+                    out["ratio"] = _to_float(val)
+        elif t.startswith("Class:") and not out.get("user_level"):
+            out["user_level"] = t.split(":", 1)[1].strip()
+
+    joined = html.xpath('//li[starts-with(normalize-space(.),"Joined:")]//span/@title')
+    if joined:
+        out["join_at"] = _parse_join_at(joined[0])
+    else:
+        for t in li_texts:
+            if t.startswith("Joined:"):
+                out["join_at"] = _parse_join_at(t.split(":", 1)[1].strip())
+                break
+    diag["user_parsed"] = {k: out.get(k) for k in ("upload", "download", "ratio", "user_level", "join_at")}
+    return out
+
+
+def _parse_emp_torrent_count(html_text: str) -> int:
+    if not html_text:
+        return 0
+    if "No torrents found" in html_text:
+        return 0
+    html = _lxml_html(html_text)
+    if html is None:
+        return 0
+    rows = html.xpath('//table[contains(@id,"torrent")]//tr[position()>1]')
+    if not rows:
+        rows = html.xpath('//table[contains(@class,"torrent")]//tr[position()>1]')
+    return len(rows)
+
+
+def _is_emp_site(site: dict) -> bool:
+    blob = f"{site.get('domain') or ''} {site.get('url') or ''}".lower()
+    return "empornium.sx" in blob or "empornium" in blob
+
+
+def _refresh_empornium(site: dict) -> tuple:
+    diag = {"stage": "refresh", "site": site.get("name"), "domain": site.get("domain"),
+            "adapter": "empornium", "schema": site.get("schema")}
+    base_url = site.get("url") or "https://www.empornium.sx/"
+    if not base_url.endswith("/"):
+        base_url += "/"
+    status, home_html = _http_get(base_url, site)
+    diag["home_status"] = status
+    diag["home_len"] = len(home_html or "")
+    if not home_html:
+        diag["error"] = "首页获取失败（Cookie/UA 过期、Cloudflare 或网络问题）"
+        return None, diag
+
+    parsed = _parse_emp_home_page(home_html, diag)
+    uid = parsed.get("userid")
+    if uid:
+        try:
+            st2, user_html = _http_get(urljoin(base_url, f"user.php?id={uid}"), site)
+            diag["user_status"] = st2
+            diag["user_len"] = len(user_html or "")
+            if user_html:
+                detail = _parse_emp_user_page(user_html, diag)
+                for k, v in detail.items():
+                    if v is not None and (parsed.get(k) is None or k in ("user_level", "join_at")):
+                        parsed[k] = v
+        except Exception:
+            diag["user_error"] = traceback.format_exc()[-500:]
+
+    if not parsed.get("username") and not parsed.get("userid"):
+        diag["error"] = "首页未找到登录用户链接（可能 Cookie 失效或页面结构变化）"
+        return None, diag
+
+    if uid:
+        try:
+            _, seed_html = _http_get(urljoin(base_url, f"torrents.php?type=seeding&userid={uid}"), site)
+            parsed["seeding"] = _parse_emp_torrent_count(seed_html)
+            _, leech_html = _http_get(urljoin(base_url, f"torrents.php?type=leeching&userid={uid}"), site)
+            parsed["leeching"] = _parse_emp_torrent_count(leech_html)
+        except Exception:
+            diag["torrent_count_error"] = traceback.format_exc()[-300:]
+
+    upload = _to_int(parsed.get("upload"))
+    download = _to_int(parsed.get("download"))
+    ratio = parsed.get("ratio")
+    if ratio is None:
+        ratio = round(upload / download, 3) if download > 0 else 0.0
+    parsed["upload"] = upload
+    parsed["download"] = download
+    parsed["ratio"] = float(ratio)
+
+    diag["parsed"] = {k: parsed.get(k) for k in (
+        "userid", "username", "user_level", "join_at", "upload", "download",
+        "ratio", "bonus", "seeding", "leeching")}
+    diag["success"] = True
+    return _build_site_userdata(site, parsed), diag
+
+
+# ===========================================================================
+# 2) 核弹头 HD-Torrents（TBDev）
+# ===========================================================================
 
 def _parse_hdt_home(html_text: str, diag: dict) -> dict:
     out = {}
@@ -186,7 +404,6 @@ def _parse_hdt_home(html_text: str, diag: dict) -> dict:
     if m:
         out["ratio"] = _to_float(m.group(1))
 
-    # ↑ 上传 / ↓ 下载（首页统计条）
     m = re.search(r"↑\s*([\d.,]+\s*[KMGTPE]?i?B)", body_text, re.I)
     if m:
         out["upload"] = _fsize_bytes(m.group(1))
@@ -208,7 +425,6 @@ def _parse_hdt_home(html_text: str, diag: dict) -> dict:
             out["download"] = _fsize_bytes(t)
             diag["home_download_raw"] = t
 
-    # 做种 / 下载中数量
     m = re.search(r'title="Seed"[^>]*>\s*([\d,]+)', html_text)
     if m:
         out["seeding"] = int(m.group(1).replace(",", ""))
@@ -224,7 +440,6 @@ def _parse_hdt_home(html_text: str, diag: dict) -> dict:
         if nodes:
             out["leeching"] = _to_int_num(_text(nodes[0]))
 
-    # Bonus Points
     nodes = html.xpath('//a[@href="seedbonus.php"]')
     if nodes:
         out["bonus"] = _to_float(_text(nodes[0]))
@@ -277,6 +492,11 @@ def _parse_hdt_usercp(html_text: str, diag: dict) -> dict:
     return out
 
 
+def _is_hdt_site(site: dict) -> bool:
+    blob = f"{site.get('domain') or ''} {site.get('url') or ''}".lower()
+    return "hd-torrents.org" in blob
+
+
 def _refresh_hdt(site: dict) -> tuple:
     diag = {"stage": "refresh", "site": site.get("name"), "domain": site.get("domain"), "adapter": "hdt"}
     base_url = site.get("url") or "https://hd-torrents.org/"
@@ -306,7 +526,6 @@ def _refresh_hdt(site: dict) -> tuple:
                     if v is None:
                         continue
                     if k in ("user_level", "join_at", "upload", "download", "bonus"):
-                        # 用户面板的统计更完整，优先使用
                         parsed[k] = v
                     elif not parsed.get(k):
                         parsed[k] = v
@@ -332,9 +551,9 @@ def _refresh_hdt(site: dict) -> tuple:
     return _build_site_userdata(site, parsed), diag
 
 
-# ---------------------------------------------------------------------------
-# Torr9 / TR4KER
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 3) Torr9 / TR4KER（Laravel SPA，/api/me）
+# ===========================================================================
 
 def _is_tr4ker_site(site: dict) -> bool:
     blob = f"{site.get('domain') or ''} {site.get('url') or ''} {site.get('name') or ''}".lower()
@@ -346,7 +565,6 @@ def _collect_dicts(obj, depth: int = 0, acc: list = None) -> list:
         acc = []
     if not isinstance(obj, dict) or depth > 4:
         return acc
-    # 先收集内层 user/data 字典，便于优先取到用户字段
     for key in ("data", "user", "account", "profile", "me", "attributes", "result"):
         val = obj.get(key)
         if isinstance(val, dict):
@@ -355,11 +573,11 @@ def _collect_dicts(obj, depth: int = 0, acc: list = None) -> list:
     return acc
 
 
-def _dicts_get(dicts: list, keys: tuple, skip: tuple = ()):
+def _dicts_get(dicts: list, keys: tuple):
     for d in dicts:
         lower = {str(k).lower(): v for k, v in d.items()}
         for k in keys:
-            if k in lower and lower[k] is not None and k not in skip:
+            if k in lower and lower[k] is not None:
                 return lower[k]
     return None
 
@@ -439,7 +657,6 @@ def _parse_tr4ker_me(payload: dict, diag: dict) -> dict:
 
 
 def _parse_tr4ker_dom_fallback(html_text: str, diag: dict) -> dict:
-    """接口不可用时的兜底：从页面文本提取 RATIO 数值等。"""
     out = {}
     if not html_text:
         return out
@@ -462,7 +679,6 @@ def _refresh_tr4ker(site: dict) -> tuple:
         base_url += "/"
 
     parsed = {}
-    # 1) 站点自身接口 GET /api/me（与前端同源，Cookie 鉴权）
     status, body = _http_get(
         urljoin(base_url, "api/me"), site, timeout=30,
         accept="application/json, text/plain, */*",
@@ -476,14 +692,12 @@ def _refresh_tr4ker(site: dict) -> tuple:
             payload = json.loads(body)
         except Exception:
             try:
-                # 兼容 JSON 前后夹杂空白/BOM
                 payload = json.loads(body.strip().lstrip("\ufeff"))
             except Exception:
                 payload = None
     if isinstance(payload, dict):
         parsed = _parse_tr4ker_me(payload, diag)
 
-    # 2) /api/me 不可用时，尝试首页 DOM 兜底（至少保留分享率等信息）
     if not parsed or (parsed.get("upload") is None and parsed.get("bonus") is None and not parsed.get("username")):
         diag["me_error"] = "GET /api/me 未返回有效 JSON（可能未登录/Cookie 失效或站点不可达）"
         try:
@@ -498,7 +712,8 @@ def _refresh_tr4ker(site: dict) -> tuple:
             diag["error"] = "未获取到 TR4KER 用户数据（站点不可达或 Cookie 失效）"
             return None, diag
 
-    if not parsed.get("username") and parsed.get("upload") is None and parsed.get("download") is None and parsed.get("bonus") is None and parsed.get("ratio") is None:
+    if not parsed.get("username") and parsed.get("upload") is None and parsed.get("download") is None \
+            and parsed.get("bonus") is None and parsed.get("ratio") is None:
         diag["error"] = "解析结果为空"
         return None, diag
 
@@ -521,9 +736,9 @@ def _refresh_tr4ker(site: dict) -> tuple:
     return _build_site_userdata(site, parsed), diag
 
 
-# ---------------------------------------------------------------------------
-# 通用
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 通用构建与挂钩
+# ===========================================================================
 
 def _build_site_userdata(site: dict, parsed: dict):
     from app.schemas import SiteUserData
@@ -550,37 +765,40 @@ def _build_site_userdata(site: dict, parsed: dict):
     )
 
 
-def _is_hdt_site(site: dict) -> bool:
-    blob = f"{site.get('domain') or ''} {site.get('url') or ''}".lower()
-    return "hd-torrents.org" in blob
-
-
-def _patched_refresh_userdata(self, site):
-    """拦截 IndexerModule.refresh_userdata：核弹头与 Torr9 走专用解析，其余站点透传原逻辑。"""
-    if isinstance(site, dict):
-        if _is_hdt_site(site):
-            try:
-                data, diag = _refresh_hdt(site)
-                _record(diag)
-                return data
-            except Exception:
-                _record({"stage": "refresh", "adapter": "hdt", "error": traceback.format_exc()[-1500:]})
-                return None
-        if _is_tr4ker_site(site):
-            try:
-                data, diag = _refresh_tr4ker(site)
-                _record(diag)
-                return data
-            except Exception:
-                _record({"stage": "refresh", "adapter": "tr4ker", "error": traceback.format_exc()[-1500:]})
-                return None
-    if _ORIG_REFRESH is not None:
-        return _ORIG_REFRESH(self, site)
+def _call_original(self, site):
+    try:
+        from app.modules.indexer import IndexerModule
+        fn = getattr(IndexerModule, _ORIG_ATTR, None)
+        if fn is not None and fn is not _patched_refresh_userdata:
+            return fn(self, site)
+    except Exception:
+        pass
     return None
 
 
+def _patched_refresh_userdata(self, site):
+    """拦截 IndexerModule.refresh_userdata：三站走专用解析，其余站点透传给原始方法。"""
+    if isinstance(site, dict):
+        try:
+            if _is_emp_site(site):
+                data, diag = _refresh_empornium(site)
+                _record(diag)
+                return data
+            if _is_hdt_site(site):
+                data, diag = _refresh_hdt(site)
+                _record(diag)
+                return data
+            if _is_tr4ker_site(site):
+                data, diag = _refresh_tr4ker(site)
+                _record(diag)
+                return data
+        except Exception:
+            _record({"stage": "refresh", "error": traceback.format_exc()[-1500:]})
+            return None
+    return _call_original(self, site)
+
+
 def apply_patch() -> bool:
-    global _ORIG_REFRESH
     try:
         from app.modules.indexer import IndexerModule
     except Exception:
@@ -588,13 +806,21 @@ def apply_patch() -> bool:
     cur = getattr(IndexerModule, "refresh_userdata", None)
     if cur is None:
         return False
-    if cur is not _patched_refresh_userdata:
-        if _ORIG_REFRESH is None or getattr(_ORIG_REFRESH, "__name__", "") != "refresh_userdata":
-            _ORIG_REFRESH = cur
+    if getattr(IndexerModule, _ORIG_ATTR, None) is None and cur is not _patched_refresh_userdata:
+        cand = cur
+        # 若当前挂着旧版/其他插件的包装函数，沿它们的 _ORIG_REFSH 回溯到真正的原始方法
+        for _ in range(4):
+            mod = sys.modules.get(getattr(cand, "__module__", ""))
+            prev = getattr(mod, "_ORIG_REFRESH", None) if mod is not None else None
+            if not callable(prev) or prev is cand:
+                break
+            cand = prev
+        setattr(IndexerModule, _ORIG_ATTR, cand)
+    if IndexerModule.refresh_userdata is not _patched_refresh_userdata:
         IndexerModule.refresh_userdata = _patched_refresh_userdata
     try:
         from app.log import logger
-        logger.info(f"HdtTr4kerSiteFix apply_patch hooked={IndexerModule.refresh_userdata is _patched_refresh_userdata}")
+        logger.info(f"SiteUserDataFix apply_patch hooked={IndexerModule.refresh_userdata is _patched_refresh_userdata}")
     except Exception:
         pass
     return IndexerModule.refresh_userdata is _patched_refresh_userdata
@@ -604,9 +830,9 @@ apply_patch()
 
 
 class HdtTr4kerSiteFix(_PluginBase):
-    plugin_name = "核弹头与 Torr9 站点数据解析修复"
-    plugin_desc = "适配 HD-Torrents(TBDev) 与 TR4KER/Torr9(Laravel /api/me)，修复上传/下载/分享率/积分等数据"
-    plugin_version = "1.0.0"
+    plugin_name = "站点用户数据解析修复（峨嵋派/核弹头/Torr9）"
+    plugin_desc = "适配峨嵋派、HD-Torrents(核弹头)、TR4KER/Torr9，修复上传/下载/分享率/积分/等级等数据"
+    plugin_version = "1.1.0"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "hdttr4kersitefix_"
     plugin_order = 1
@@ -636,6 +862,9 @@ class HdtTr4kerSiteFix(_PluginBase):
         try:
             from app.modules.indexer import IndexerModule
             hooked = getattr(IndexerModule, "refresh_userdata", None) is _patched_refresh_userdata
+            orig = getattr(IndexerModule, _ORIG_ATTR, None)
+            orig_name = f"{getattr(orig, '__module__', '')}.{getattr(orig, '__name__', '')}" if orig else None
         except Exception:
             hooked = False
-        return {"patched": hooked, "last_diag": _LAST_DIAG}
+            orig_name = None
+        return {"patched": hooked, "orig": orig_name, "last_diag": _LAST_DIAG}
