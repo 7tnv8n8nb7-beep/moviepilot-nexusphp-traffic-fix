@@ -1715,7 +1715,7 @@ apply_patch()
 class HdtTr4kerSiteFix(_PluginBase):
     plugin_name = "站点用户数据解析修复（峨嵋派/核弹头/Torr9/好学）"
     plugin_desc = "适配峨嵋派、HD-Torrents(核弹头)、TR4KER/Torr9、好学(hxpt.org FluxTorrent)，修复上传/下载/分享率/积分/等级数据与好学搜索/站点测试"
-    plugin_version = "1.3.2"
+    plugin_version = "1.3.3"
     plugin_author = "WorkBuddy"
     plugin_config_prefix = "hdttr4kersitefix_"
     plugin_order = 1
@@ -1784,7 +1784,7 @@ class HdtTr4kerSiteFix(_PluginBase):
                 patches["site_chain_test"] = False
         except Exception:
             pass
-        return {"version": plugin_version, "patched": hooked, "orig": orig_name, "sites_patched": sites_patched,
+        return {"version": getattr(self, "plugin_version", None), "patched": hooked, "orig": orig_name, "sites_patched": sites_patched,
                 "sites_helper_file": helper_file, "alias_probe": alias_probe,
                 "patches": patches, "last_search": _LAST_SEARCH_DIAG,
                 "last_diag": _LAST_DIAG}
